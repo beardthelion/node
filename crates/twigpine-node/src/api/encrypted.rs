@@ -36,7 +36,7 @@ const SERVE_CHUNK_BYTES: usize = 64 * 1024;
 /// it is released only when the last slice of that allocation is dropped.
 struct ServePermits {
     _global: tokio::sync::OwnedSemaphorePermit,
-    _per_source: Option<crate::rate_limit::PerCallerPermit>,
+    _per_source: crate::rate_limit::PerCallerPermit,
 }
 
 /// One served envelope allocation and the admission charged for it. Field order
@@ -127,7 +127,7 @@ pub async fn get_encrypted_blob(
     auth: Option<Extension<AuthenticatedDid>>,
     Path((owner, repo, oid)): Path<(String, String, String)>,
 ) -> Result<axum::response::Response> {
-    let key = crate::rate_limit::client_key(&headers, peer, state.push_limiter_trust);
+    let key = state.client_key(&headers, peer);
     let caller = auth.as_ref().map(|e| e.0 .0.as_str());
     let (record, _rules) =
         crate::api::authorize_repo_read(&state, &owner, &repo, caller, "/").await?;
@@ -144,26 +144,21 @@ pub async fn get_encrypted_blob(
         Ok(permit) => permit,
         Err(_) => {
             tracing::warn!("encrypted-blob serve cap reached; shedding request with 503");
-            if let Some(key) = key.as_deref() {
-                state.encrypted_blob_rate_limiter.refund(key).await;
-            }
+            state.encrypted_blob_rate_limiter.refund(&key).await;
             return Err(AppError::Overloaded(
                 "encrypted blob service at capacity, retry shortly".into(),
             ));
         }
     };
-    let per_source = match key.as_deref() {
-        Some(ip) => match state.encrypted_serve_per_caller.try_acquire(ip) {
-            Some(permit) => Some(permit),
-            None => {
-                tracing::warn!(key = %ip, "encrypted-blob per-source serve cap reached; shedding request with 503");
-                state.encrypted_blob_rate_limiter.refund(ip).await;
-                return Err(AppError::Overloaded(
-                    "encrypted blob service at capacity for this source, retry shortly".into(),
-                ));
-            }
-        },
-        None => None,
+    let per_source = match state.encrypted_serve_per_caller.try_acquire(&key) {
+        Some(permit) => permit,
+        None => {
+            tracing::warn!(key = %key, "encrypted-blob per-source serve cap reached; shedding request with 503");
+            state.encrypted_blob_rate_limiter.refund(&key).await;
+            return Err(AppError::Overloaded(
+                "encrypted blob service at capacity for this source, retry shortly".into(),
+            ));
+        }
     };
     // Opaque on purpose: the error text names the node's Kubo endpoint and the
     // upstream status, neither of which an anonymous caller should see.
@@ -506,6 +501,46 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
+    #[sqlx::test]
+    async fn serve_admission_and_refunds_use_the_trusted_proxy_key(pool: sqlx::PgPool) {
+        use crate::rate_limit::{RateLimiter, TrustedProxy, TrustedProxyPeers};
+
+        let mut kubo = mockito::Server::new_async().await;
+        let _m = mock_cat(&mut kubo, 200, b"E".to_vec()).await;
+        let (mut state, path) = serving_state(pool, kubo.url(), true).await;
+        state.push_limiter_trust = TrustedProxy::XForwardedFor;
+        state.push_limiter_trusted_peers = TrustedProxyPeers::from_env_value("10.0.0.1").unwrap();
+        state.encrypted_blob_rate_limiter =
+            RateLimiter::new_bounded(2, std::time::Duration::from_secs(60), 10);
+        let router = crate::server::build_router(state);
+        let request = |client| {
+            let mut request = get_from(&path, "10.0.0.1");
+            request.headers_mut().insert(
+                "x-forwarded-for",
+                axum::http::HeaderValue::from_static(client),
+            );
+            request
+        };
+
+        let first = router
+            .clone()
+            .oneshot(request("203.0.113.21"))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        for _ in 0..3 {
+            let resp = router
+                .clone()
+                .oneshot(request("203.0.113.21"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let other = router.oneshot(request("203.0.113.22")).await.unwrap();
+        assert_eq!(other.status(), StatusCode::OK);
+        drop(first);
+    }
+
     /// Denied lookups and upstream failures really cost the caller: refunding
     /// them would let existence probing or Kubo pressure escape the brake.
     #[sqlx::test]
@@ -566,7 +601,9 @@ mod tests {
         let permit = pool.clone().try_acquire_owned().unwrap();
         let permits = super::ServePermits {
             _global: permit,
-            _per_source: None,
+            _per_source: crate::rate_limit::PerCallerConcurrency::new(1, 1)
+                .try_acquire("test")
+                .unwrap(),
         };
         let mut body = super::envelope_body(
             vec![1u8; 3 * super::SERVE_CHUNK_BYTES],
@@ -594,7 +631,9 @@ mod tests {
         let permit = pool.clone().try_acquire_owned().unwrap();
         let permits = super::ServePermits {
             _global: permit,
-            _per_source: None,
+            _per_source: crate::rate_limit::PerCallerConcurrency::new(1, 1)
+                .try_acquire("test")
+                .unwrap(),
         };
         let body = super::envelope_body(
             vec![1u8; 3 * super::SERVE_CHUNK_BYTES],
@@ -615,7 +654,9 @@ mod tests {
         let permit = pool.clone().try_acquire_owned().unwrap();
         let permits = super::ServePermits {
             _global: permit,
-            _per_source: None,
+            _per_source: crate::rate_limit::PerCallerConcurrency::new(1, 1)
+                .try_acquire("test")
+                .unwrap(),
         };
         let mut body = super::envelope_body(
             vec![1u8; 3 * super::SERVE_CHUNK_BYTES],

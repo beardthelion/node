@@ -690,10 +690,10 @@ where
     T: Send + 'static,
     F: FnOnce(&str, &std::path::Path, std::time::Instant) -> Result<T> + Send + 'static,
 {
-    let caller_key = read_caller_key(headers, peer, state.push_limiter_trust);
+    let caller_key = state.client_key(headers, peer);
     let caller_permit = acquire_read_caller_permit(
         &state.git_read_per_caller,
-        caller_key.as_deref(),
+        &caller_key,
         &record.name,
         handler,
     )?;
@@ -21669,6 +21669,25 @@ mod commits_tags_tests {
         assert!(capped.1.get("retry-after").is_some());
         let other = call(&fx.state, None, Some("203.0.113.10:5000"), &uri).await;
         assert_eq!(other.0, StatusCode::OK, "{}", other.2);
+    }
+
+    #[sqlx::test]
+    async fn commits_and_tags_without_a_peer_share_the_read_cap(pool: sqlx::PgPool) {
+        let mut fx = Fx::new(pool).await;
+        let dir = fx.repo("lin", true).await;
+        linear(&dir);
+        fx.state.git_read_per_caller = crate::rate_limit::PerCallerConcurrency::new(1, 100);
+        let _held = fx
+            .state
+            .git_read_per_caller
+            .try_acquire(crate::rate_limit::UNKNOWN_PEER_KEY)
+            .expect("fill the unknown-peer slot");
+
+        for uri in [commits_uri("lin", ""), tags_uri("lin")] {
+            let (status, headers, body) = call(&fx.state, None, None, &uri).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {body}");
+            assert!(headers.get("retry-after").is_some());
+        }
     }
 
     /// Requests that must read exactly like a missing repo: private, hidden by a
